@@ -522,6 +522,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_FAULT_ASK` | off | `1`: a write fault on a block another thread is opening asks Windows whether it is writable, as before (slow in cutscenes) |
 | `VICTORY_PLANE_PIN` | off | `1`: uploads of CPU-written planes always take the runtime's mapping lock, as before |
 | `VICTORY_STORE_BESIDE`, `VICTORY_GUARD_HOT` | launcher: `1`, `50` | the title's single stores into guarded memory are done beside the guard; a block written again and again is left open for that many ms |
+| `VICTORY_INDEX_HEAP_SPANS` | launcher: `1` | each host copy's span of the view heap is kept up to date as its slots change, not joined from every slot at each pass (ported from ProjectLeonida/mandy; `VICTORY_AB` can turn it in a diagnostics build) |
 | `VICTORY_TEXTURES_BACK` | on (in the code) | textures made in the PC's memory are made in the card's again once it has room (`0`: they stay) |
 | `VICTORY_ALLOCATOR` | mimalloc (in the code) | the allocator of the layer's own code (`system`: the Windows heap, as before); the title's and the driver's memory are not touched |
 | `VICTORY_ROOM_REAL` | on (in the code) | no room for new textures while the card's memory in use is within 256 MB of its budget, whatever lies free inside texture blocks (`0`: as before) |

@@ -761,7 +761,7 @@ impl<T> Default for HeapRanges<T> {
 #[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: SweepState<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
@@ -825,6 +825,140 @@ impl<T> HeapRanges<T> {
     #[cfg(test)]
     fn is_none(&self, slot: u32) -> bool {
         self.index.get(slot as usize).is_none_or(|&idx| idx == u32::MAX)
+    }
+}
+
+/// The parts of a round, one looked at again each pass.
+const PARTS: usize = HEAP_ROUND as usize;
+
+/// A copy and the span of it that ranges cover.
+type Span<T> = (std::sync::Arc<T>, u64, u64);
+
+/// A copy's address, as [`crate::host::ByCopy`] wants it.
+fn copy_key<T>(copy: &std::sync::Arc<T>) -> usize {
+    std::sync::Arc::as_ptr(copy) as usize
+}
+
+mod heap_sweep;
+#[cfg(test)]
+mod heap_sweep_tests;
+
+/// The slots of a heap and the spans of their copies, kept one of two ways:
+/// every slot's range, joined into spans at each pass ([`HeapRanges`]), or
+/// each copy's span kept up to date as its slots change
+/// ([`heap_sweep::IndexedSweep`], `VICTORY_INDEX_HEAP_SPANS=1`; ported from
+/// ProjectLeonida/mandy d367675c7, where on a Series X walk on an RX 6800
+/// the frame's median was 4.8 ms shorter, and 1.6 ms standing on an RTX
+/// 4060 Ti). Both give the same spans.
+enum SweepState<T> {
+    Legacy(HeapRanges<std::sync::Arc<T>>),
+    Indexed(heap_sweep::IndexedSweep<T>),
+}
+
+impl<T> SweepState<T> {
+    fn new(indexed: bool) -> Self {
+        if indexed { Self::Indexed(Default::default()) } else { Self::Legacy(Default::default()) }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Legacy(sweep) => sweep.clear(),
+            Self::Indexed(sweep) => sweep.clear(),
+        }
+    }
+
+    /// Forgets the slots of part `part` of [`PARTS`]
+    /// (`HostHeap::buffer_slots_of`): those the pass does not set again.
+    fn forget_part(&mut self, part: u32) {
+        match self {
+            Self::Legacy(sweep) => sweep.forget_part(part, PARTS as u32),
+            Self::Indexed(sweep) => sweep.forget_part(part),
+        }
+    }
+
+    fn set(&mut self, slot: u32, range: Option<Span<T>>) {
+        match self {
+            Self::Legacy(sweep) => sweep.set(slot, range),
+            Self::Indexed(sweep) => sweep.set(slot, range),
+        }
+    }
+
+    /// `VICTORY_AB` turning the switch: the slots seen so far go over to the
+    /// other way under the heap's lock, so no slot is read again and the
+    /// round stays in step.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn change_backend(&mut self, indexed: bool) {
+        if matches!(self, Self::Indexed(_)) == indexed {
+            return;
+        }
+        let mut next = Self::new(indexed);
+        match self {
+            Self::Legacy(sweep) => {
+                for (slot, range) in std::mem::take(&mut sweep.dense) {
+                    next.set(slot, Some(range));
+                }
+            }
+            Self::Indexed(sweep) => sweep.take_slots(|slot, range| next.set(slot, Some(range))),
+        }
+        *self = next;
+    }
+
+    /// The spans of this pass; `hint` is how many copies the last one had.
+    fn snapshot(&mut self, hint: usize) -> SweepSnapshot<'_, T> {
+        match self {
+            Self::Legacy(sweep) => {
+                let mut spans: crate::host::ByCopy<Span<T>> =
+                    std::collections::HashMap::with_capacity_and_hasher(hint, Default::default());
+                let mut views = 0u32;
+                for (copy, from, to) in sweep.ranges() {
+                    views += 1;
+                    let span = spans.entry(copy_key(copy)).or_insert_with(|| (copy.clone(), *from, *to));
+                    span.1 = span.1.min(*from);
+                    span.2 = span.2.max(*to);
+                }
+                SweepSnapshot::Legacy { spans, views }
+            }
+            Self::Indexed(sweep) => {
+                sweep.finish();
+                SweepSnapshot::Indexed(sweep)
+            }
+        }
+    }
+}
+
+impl<T> Default for SweepState<T> {
+    fn default() -> Self {
+        static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::new(*INDEXED.get_or_init(|| {
+            let indexed = crate::switch::on("VICTORY_INDEX_HEAP_SPANS");
+            if indexed {
+                tracing::info!("heap buffer spans kept up to date as slots change (VICTORY_INDEX_HEAP_SPANS)");
+            }
+            indexed
+        }))
+    }
+}
+
+/// One span per live copy, the same either way; their order is not.
+enum SweepSnapshot<'a, T> {
+    Legacy { spans: crate::host::ByCopy<Span<T>>, views: u32 },
+    Indexed(&'a heap_sweep::IndexedSweep<T>),
+}
+
+impl<T> SweepSnapshot<'_, T> {
+    /// Copies, and the views of them.
+    fn counts(&self) -> (usize, u32) {
+        match self {
+            Self::Legacy { spans, views } => (spans.len(), *views),
+            Self::Indexed(sweep) => (sweep.len(), sweep.views()),
+        }
+    }
+
+    fn for_each(&self, visit: impl FnMut(&Span<T>)) {
+        match self {
+            Self::Legacy { spans, .. } => spans.values().for_each(visit),
+            Self::Indexed(sweep) => sweep.values().for_each(visit),
+        }
     }
 }
 
@@ -1263,6 +1397,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    #[cfg(feature = "diagnostics")]
+    if let Some(indexed) = crate::ab::pick("VICTORY_INDEX_HEAP_SPANS") {
+        ranges.change_backend(indexed);
+    }
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
@@ -1271,7 +1409,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        ranges.forget_part(part);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
         slots
@@ -1343,19 +1481,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    let copies = spans.len();
+    let spans = ranges.snapshot(*last_spans);
+    let (copies, views) = spans.counts();
     *last_spans = copies;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let mut bytes = 0u64;
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1367,33 +1496,34 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
+    let mut found = Vec::with_capacity(copies);
     if every > 1 {
         let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (_, (shadow, from, to)) in spans {
+        spans.for_each(|(shadow, from, to)| {
+            bytes += to - from;
             if shadow.unwatched() {
                 let id = shadow.id();
                 if let Some(&(last, low, high)) = unwatched.get(&id)
-                    && frame >= last && frame - last < every && low <= from && to <= high
+                    && frame >= last && frame - last < every && low <= *from && *to <= high
                 {
                     next_unwatched.insert(id, (last, low, high));
-                    continue;
+                    return;
                 }
-                next_unwatched.insert(id, (frame, from, to));
+                next_unwatched.insert(id, (frame, *from, *to));
             }
-            let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
-        }
+            found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        });
         *unwatched = next_unwatched;
     } else {
         if !unwatched.is_empty() {
             unwatched.clear();
         }
-        for (_, (shadow, from, to)) in spans {
-            let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
-        }
+        spans.for_each(|(shadow, from, to)| {
+            bytes += to - from;
+            found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        });
     }
+    drop(spans);
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
